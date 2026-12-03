@@ -6,12 +6,13 @@ import { UserType, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { calculateDisbursement, validateDisbursement } from '../../../../lib/calculation';
 import { getActiveCreditParameters } from '../../../../lib/credit-parameters';
-import { checkIdempotency, saveIdempotencyRecordTx } from '../../../../lib/idempotency';
+import { checkIdempotency } from '../../../../lib/idempotency';
 import { handleOptions, getCorsHeaders } from '../../../../lib/cors';
 import { isEnabled } from '../../../../lib/feature-flags';
 import { InsufficientWalletBalanceError } from '../../../../lib/wallets';
 import { debitWalletA, walletABalanceKobo } from '../../../../lib/wallet-a';
-import { recordPartnerChanges, partnerTotals } from '../../../../lib/partner-totals';
+import { partnerTotals } from '../../../../lib/partner-totals';
+import { lockCustomer, bookAdvance } from '../../../../lib/advance-booking';
 import { isInCohort } from '../../../../lib/cohort';
 import { recordDecision, type DecisionRecord } from '../../../../lib/decision-log';
 import { computeWindows } from '../../../../lib/recovery-window';
@@ -131,7 +132,7 @@ async function debitHandler(request: AuthenticatedRequest) {
       isEnabled('disbursements_enabled'),
       isEnabled('scoring_engine_enabled'),
     ]);
-    let customer = customerRow;
+    const customer = customerRow;
     const baseDecision = {
       decisionId,
       meterToken,
@@ -286,102 +287,23 @@ async function debitHandler(request: AuthenticatedRequest) {
     let result;
     try {
       result = await prisma.$transaction(async (tx) => {
-        // Customer: create if new (race-safe), lock, re-check. Two first-ever
-        // advances for one meter must not both pass or 500 on the unique key.
-        if (!customer) {
-          await tx.$executeRaw`
-            INSERT INTO "Customers"
-              ("meterToken", "lastInteraction", "riskLevel", outstanding, status, state, band, "dateAdded")
-            VALUES
-              (${meterToken}, NOW(), 'low', 0, 'active', 'active', ${band}::"TariffBand", NOW())
-            ON CONFLICT ("meterToken") DO NOTHING`;
-        }
-        const lockedCustomer = await tx.$queryRaw<{ id: number }[]>`
-          SELECT id FROM "Customers" WHERE "meterToken" = ${meterToken} FOR UPDATE`;
-        customer = await tx.customer.findUniqueOrThrow({ where: { id: lockedCustomer[0].id } });
+        // Customer: create if new (race-safe), lock, re-check — one statement
+        // (lib/advance-booking.ts). Two first-ever advances for one meter must
+        // not both pass or 500 on the unique key.
+        const locked = await lockCustomer(tx, { meterToken, band });
 
-        if (BLOCKED_CUSTOMER_STATUSES.includes(customer.status.toLowerCase())) {
-          throw new DeclineError('Meter is not eligible for advances', 'eligibility_exclusion', { customer_status: customer.status });
-        }
-        const openNow = await tx.obligation.count({
-          where: { customerId: customer.id, status: { in: [...OPEN_OBLIGATION_STATUSES] }, remainingKobo: { gt: 0 } },
-        });
-        if (openNow >= params.maxConcurrentObligations) {
-          throw new DeclineError('Meter already has the maximum number of outstanding advances', 'concurrent_obligations', { open_obligation_count: openNow });
+        if (BLOCKED_CUSTOMER_STATUSES.includes(locked.status.toLowerCase())) {
+          throw new DeclineError('Meter is not eligible for advances', 'eligibility_exclusion', { customer_status: locked.status });
         }
 
         const transactionId = `DBT-${Date.now()}-${Math.random().toString(36).slice(2, 11).toUpperCase()}`;
-        const transaction = await tx.transactions.create({
-          data: {
-            date: disbursementDate,
-            transactionId,
-            aggregatorId: isAggregator ? aggregator!.id : null,
-            customerId: customer.id,
-            branch: meterToken,
-            amount: new Prisma.Decimal(calc.obligationKobo).div(100),
-            obligationKobo: calc.obligationKobo,
-            disbursedKobo: calc.disbursedKobo,
-            serviceKobo: calc.serviceKobo,
-            rateBps: calc.rateBps,
-            transactionType: 'debit',
-            transactionStatus: 'successful',
-            paymentStatus: 'unpaid',
-            discoAdminId: discoAdmin.id,
-          },
-        });
-
-        // §3.7: full obligation registered against the meter, status Current.
-        const obligation = await tx.obligation.create({
-          data: {
-            transactionId: transaction.id,
-            meterToken,
-            customerId: customer.id,
-            discoAdminId: discoAdmin.id,
-            obligationKobo: calc.obligationKobo,
-            disbursedKobo: calc.disbursedKobo,
-            serviceKobo: calc.serviceKobo,
-            remainingKobo: calc.obligationKobo,
-            rateBps: calc.rateBps,
-            status: 'Current',
-            band: customer.band,
-            disbursementDate,
-            expectedRecoveryDate: windows.expectedRecoveryDate,
-            watchDate: windows.watchDate,
-            delayedDate: windows.delayedDate,
-            defaultDate: windows.defaultDate,
-            windowParameterVersion: windowParams.version,
-          },
-        });
-
-        // The approved decision is written with the disbursement, so a log entry
-        // saying "approved" always has a transaction behind it.
-        await recordDecision({ ...approvedDecision, correlationId: transactionId }, tx);
-
-        const updatedCustomer = await tx.customer.update({
-          where: { id: customer.id },
-          data: {
-            outstanding: { increment: new Prisma.Decimal(calc.obligationKobo).div(100) },
-            lastInteraction: new Date(),
-          },
-        });
-
-        await tx.audit.create({
-          data: {
-            userId: request.user!.userId,
-            employeeName: request.user!.email,
-            emailAddress: request.user!.email,
-            activity: `Debit ${transactionId}: meterToken=${meterToken}, obligation=${calc.obligationKobo}k, disbursed=${calc.disbursedKobo}k, service=${calc.serviceKobo}k, decision=${decisionId}`,
-            meterId: meterToken,
-          },
-        });
-
         const responseBodyForIdempotency = {
           success: true,
           decision: 'approved',
           message: 'Debit transaction processed successfully',
           data: {
             transactionId,
-            obligationId: obligation.id,
+            obligationId: null as number | null, // filled in with the new obligation's id
             decisionId,
             calculation: {
               obligationKobo: calc.obligationKobo,
@@ -391,19 +313,58 @@ async function debitHandler(request: AuthenticatedRequest) {
             },
           },
         };
-        await saveIdempotencyRecordTx(tx, idempotencyKey!, callerId, callerType, 201, responseBodyForIdempotency);
+
+        // One statement (lib/advance-booking.ts): re-check the meter's open
+        // advances under the customer lock, then write the transaction, its
+        // §3.7 obligation (full amount, status Current), the §6.1 approved
+        // decision (so "approved" always has a transaction behind it), the
+        // customer's total, the audit line, the idempotency record (inside
+        // this transaction, not after commit) and the disco/aggregator total
+        // changes — recorded as pending changes, not updates to the partner
+        // rows every advance would queue on (lib/partner-totals.ts).
+        const booking = await bookAdvance(tx, {
+          customerId: locked.id,
+          meterToken,
+          band: locked.band,
+          openStatuses: OPEN_OBLIGATION_STATUSES,
+          maxOpen: params.maxConcurrentObligations,
+          transaction: {
+            transactionId,
+            date: disbursementDate,
+            aggregatorId: isAggregator ? aggregator!.id : null,
+            discoAdminId: discoAdmin.id,
+            obligationKobo: calc.obligationKobo,
+            disbursedKobo: calc.disbursedKobo,
+            serviceKobo: calc.serviceKobo,
+            rateBps: calc.rateBps,
+          },
+          windows: {
+            expectedRecoveryDate: windows.expectedRecoveryDate,
+            watchDate: windows.watchDate,
+            delayedDate: windows.delayedDate,
+            defaultDate: windows.defaultDate,
+            parameterVersion: windowParams.version,
+          },
+          decision: approvedDecision,
+          audit: {
+            userId: request.user!.userId,
+            employeeName: request.user!.email,
+            emailAddress: request.user!.email,
+            activity: `Debit ${transactionId}: meterToken=${meterToken}, obligation=${calc.obligationKobo}k, disbursed=${calc.disbursedKobo}k, service=${calc.serviceKobo}k, decision=${decisionId}`,
+          },
+          idempotency: { key: idempotencyKey!, callerId, callerType, status: 201, body: responseBodyForIdempotency },
+          partnerChanges: [
+            { partnerType: 'disco', partnerId: discoAdmin.id, balanceDeltaKobo: -calc.disbursedKobo, outstandingDeltaKobo: calc.disbursedKobo, reference: transactionId },
+            ...(isAggregator && aggregator
+              ? [{ partnerType: 'aggregator' as const, partnerId: aggregator.id, outstandingDeltaKobo: calc.disbursedKobo, reference: transactionId }]
+              : []),
+          ],
+        });
+        if (!booking.booked) {
+          throw new DeclineError('Meter already has the maximum number of outstanding advances', 'concurrent_obligations', { open_obligation_count: booking.openNow });
+        }
 
         // ── Shared rows last ──
-        // Disco/aggregator running totals: recorded as pending changes, not as
-        // updates to the partner rows every advance would queue on; folded in
-        // within seconds (lib/partner-totals.ts). Nothing funds or refuses an
-        // advance from these totals; Wallet A below is the funding check.
-        await recordPartnerChanges(tx, [
-          { partnerType: 'disco', partnerId: discoAdmin.id, balanceDeltaKobo: -calc.disbursedKobo, outstandingDeltaKobo: calc.disbursedKobo, reference: transactionId },
-          ...(isAggregator && aggregator
-            ? [{ partnerType: 'aggregator' as const, partnerId: aggregator.id, outstandingDeltaKobo: calc.disbursedKobo, reference: transactionId }]
-            : []),
-        ]);
         // §3.3/§7.2: taken from a Wallet A row that can cover it, checked under
         // its lock; never negative. §3.6: only the disbursed (token) value
         // leaves Wallet A; Wallet B is untouched. Wallet A is split into
@@ -413,7 +374,19 @@ async function debitHandler(request: AuthenticatedRequest) {
           `Disbursement for meter ${meterToken}: ${calc.disbursedKobo} kobo`, transactionId
         );
 
-        return { transaction, obligation, updatedCustomer, rowBalanceKobo: newBalanceKobo };
+        const obligation = {
+          id: booking.obligationId,
+          status: 'Current',
+          obligationKobo: calc.obligationKobo,
+          disbursedKobo: calc.disbursedKobo,
+          serviceKobo: calc.serviceKobo,
+          remainingKobo: calc.obligationKobo,
+          expectedRecoveryDate: windows.expectedRecoveryDate,
+          watchDate: windows.watchDate,
+          delayedDate: windows.delayedDate,
+          defaultDate: windows.defaultDate,
+        };
+        return { transaction: booking.transaction, obligation, updatedCustomer: booking.customer, rowBalanceKobo: newBalanceKobo };
       }, MONEY_TX_OPTIONS);
     } catch (txError: any) {
       // Declined inside the transaction (it rolled back, nothing was
