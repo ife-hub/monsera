@@ -9,7 +9,8 @@
 const http = require('http');
 
 const port = Number(process.argv[2] || 4001);
-const secret = process.env.SCORING_ENGINE_SECRET;
+// The service token (Credit Engine handoff §1); unset = no check, as in development.
+const secret = process.env.MONSERA_SERVICE_TOKEN || process.env.SCORING_ENGINE_SECRET;
 
 http
   .createServer((req, res) => {
@@ -17,17 +18,19 @@ http
       res.writeHead(404).end();
       return;
     }
-    if (secret && req.headers.authorization !== `Bearer ${secret}`) {
+    if (secret && req.headers['x-monsera-service-token'] !== secret) {
       res.writeHead(401).end();
       return;
     }
+    // §4: echo the caller's correlation id (the real engine makes one up if absent).
+    const correlationId = String(req.headers['x-correlation-id'] || require('crypto').randomUUID());
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       const delay = 50 + Math.floor(Math.random() * 250);
       setTimeout(() => {
         const eligible = Math.random() >= 0.05;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Correlation-ID': correlationId });
         res.end(
           JSON.stringify(
             eligible

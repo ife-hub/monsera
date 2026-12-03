@@ -14,6 +14,7 @@ import { debitWalletA, walletABalanceKobo } from '../../../../lib/wallet-a';
 import { partnerTotals } from '../../../../lib/partner-totals';
 import { lockCustomer, bookAdvance } from '../../../../lib/advance-booking';
 import { isInCohort } from '../../../../lib/cohort';
+import { buildScoringRequest, callScoringEngine, engineRecord, failureReason, featureProblems, loadVendHistory } from '../../../../lib/scoring-features';
 import { recordDecision, type DecisionRecord } from '../../../../lib/decision-log';
 import { computeWindows } from '../../../../lib/recovery-window';
 import { getActiveWindowParameters, getDailyRateKobo } from '../../../../lib/obligation-status';
@@ -22,7 +23,10 @@ import { MONEY_TX_OPTIONS, callerGone, isDatabaseOverloaded, overloadedResponse 
 /** Customer statuses that may never receive a new advance. */
 const BLOCKED_CUSTOMER_STATUSES = ['blacklisted', 'inactive', 'suspended', 'blocked'];
 const OPEN_OBLIGATION_STATUSES = ['Current', 'Watch', 'Delayed', 'Default'] as const;
-const SCORING_TIMEOUT_MS = 8000; // §3.4 / §9.2: hard timeout, decline on expiry
+// §3.4 / §9.2: hard timeout; no decision on expiry. The engine team aims to
+// answer well inside it (handoff §7); the gateway allows money requests 45s,
+// so this limit is the one that applies.
+const SCORING_TIMEOUT_MS = 8000;
 
 /** A decline decided inside the disbursement transaction (rolls it back). */
 class DeclineError extends Error {
@@ -120,10 +124,13 @@ async function debitHandler(request: AuthenticatedRequest) {
     // to the database together: one wait instead of one per read. The checks
     // still run in the same order with the same outcomes; a decline early on
     // only means a few reads were not needed.
-    const [customerRow, inCohort, vendMetrics, openObligationCount, disbursementsEnabled, scoringEnabled] = await Promise.all([
+    const [customerRow, inCohort, vendMetrics, vendHistory, openObligationCount, disbursementsEnabled, scoringEnabled] = await Promise.all([
       prisma.customer.findUnique({ where: { meterToken } }),
       isInCohort(meterToken),
-      prisma.customerVendMetrics.findUnique({ where: { meterToken } }),
+      // Meter status and tariff band; the scoring figures come from the vend
+      // records as they are now (lib/scoring-features.ts).
+      prisma.customerVendMetrics.findUnique({ where: { meterToken }, select: { meterStatus: true, tariffBand: true } }),
+      loadVendHistory(meterToken),
       // Open advances for this meter (every obligation carries its meterToken;
       // a brand-new meter has none).
       prisma.obligation.count({
@@ -173,18 +180,10 @@ async function debitHandler(request: AuthenticatedRequest) {
     // ── 6. Feature vector ──────────────────────────────────────────────────
     const band = customer?.band ?? vendMetrics?.tariffBand ?? 'B';
 
-    const scoringParams = {
-      meter_id: meterToken,
-      meter_status: vendMetrics?.meterStatus ?? 'Unknown',
-      total_vends: vendMetrics?.totalVends ?? 0,
-      vend_count_last_60_days: vendMetrics?.vendCountLast60Days ?? 0,
-      days_since_last_vend: vendMetrics?.daysSinceLastVend ?? 0,
-      median_vend_amount: vendMetrics?.medianVendAmountNaira ? Number(vendMetrics.medianVendAmountNaira) : 0,
-      vend_amount_volatility: vendMetrics?.vendAmountVolatility ? Number(vendMetrics.vendAmountVolatility) : 0,
-      inter_vend_variance: vendMetrics?.interVendVarianceDays ? Number(vendMetrics.interVendVarianceDays) : 0,
-      failed_vend_ratio: vendMetrics?.failedVendRatio ? Number(vendMetrics.failedVendRatio) : 0,
-      has_active_obligation: openObligationCount > 0,
-    };
+    // Worked out now from the meter's vend records (handoff §2, §5): a meter
+    // that has never vended sends days_since_last_vend = null, and one whose
+    // last vend was long ago sends the real number of days.
+    const scoringParams = buildScoringRequest(meterToken, vendMetrics?.meterStatus ?? 'Unknown', vendHistory, openObligationCount > 0);
     // Inputs to the platform rules, logged alongside the scoring features.
     const ruleFeatures = {
       in_cohort: true,
@@ -210,28 +209,44 @@ async function debitHandler(request: AuthenticatedRequest) {
     const goneBeforeScoring = callerGone(request);
     if (goneBeforeScoring) return goneBeforeScoring;
 
-    // ── 8. §3.4 scoring — 8s hard timeout, decline rather than proceed ────
-    const scoringStartMs = Date.now();
-    let scoringResponse: any;
-    try {
-      const response = await fetch(`${process.env.SCORING_ENGINE_URL}/decision`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(SCORING_TIMEOUT_MS),
-        headers: { Authorization: `Bearer ${process.env.SCORING_ENGINE_SECRET}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(scoringParams),
-      });
-      if (!response.ok) throw new Error(`Scoring engine returned status ${response.status}`);
-      scoringResponse = await response.json();
-    } catch (error: any) {
-      // §10: scoring service unavailability is a financial-action alert.
-      Sentry.captureException(error, { tags: { component: 'scoring-engine', type: 'scoring_unavailable' } });
+    // ── 8. §3.4 scoring — 8s hard timeout, refuse rather than proceed ─────
+    // No decision from the engine (invalid features, timeout, HTTP error) is
+    // never an approval, and is not a credit decline either: it is logged as
+    // `error` (handoff §3, §7). The caller still gets HTTP 200 "declined"
+    // (§9.1), with a reason that says whether retrying can help.
+    const engineFailed = async (failure: string, reason: string, retryable: boolean, detail: string, latencyMs: number, engineResponse: Prisma.InputJsonValue | null) => {
       await recordDecision({
-        ...baseDecision, band, features, modelVersion: 'unknown', decision: 'declined',
-        declineReason: `Scoring engine error: ${error.message}`, latencyMs: Date.now() - scoringStartMs,
+        ...baseDecision, band, features, modelVersion: 'unknown', decision: 'error',
+        declineReason: `Scoring engine error (${failure}): ${detail}`, latencyMs, engineResponse,
       });
-      return json({ success: true, decision: 'declined', reason: 'Scoring service unavailable. Please retry.', requestedKobo: calc.obligationKobo, decisionId }, 200);
+      return json({ success: true, decision: 'declined', reason, retryable, requestedKobo: calc!.obligationKobo, decisionId }, 200);
+    };
+
+    // §5: the engine's rules for the values, checked before anything is sent.
+    const problems = featureProblems(scoringParams);
+    if (problems.length) {
+      Sentry.captureException(new Error(`Scoring features failed validation: ${problems.join('; ')}`), {
+        tags: { component: 'scoring-engine', type: 'scoring_features_invalid' }, extra: { meterToken, decisionId },
+      });
+      return engineFailed('invalid_features', 'Eligibility check unavailable. Please try again later.', false, problems.join('; '), 0, null);
     }
+
+    // §4: our decision id is the correlation id, so the engine's logs, Sentry
+    // and the DecisionLog row all share one key.
+    const scoringStartMs = Date.now();
+    const outcome = await callScoringEngine(scoringParams, decisionId, SCORING_TIMEOUT_MS);
     const scoringLatencyMs = Date.now() - scoringStartMs;
+    const engineResponse = engineRecord(outcome, decisionId);
+    if (outcome.kind === 'failure') {
+      // §10: scoring service unavailability is a financial-action alert.
+      Sentry.captureException(new Error(`Scoring engine ${outcome.failure}: ${outcome.message}`), {
+        tags: { component: 'scoring-engine', type: `scoring_${outcome.failure}` },
+        extra: { decisionId, correlationIdReturned: outcome.correlationId, httpStatus: outcome.httpStatus },
+      });
+      const { reason, retryable } = failureReason(outcome.failure);
+      return engineFailed(outcome.failure, reason, retryable, outcome.message, scoringLatencyMs, engineResponse);
+    }
+    const scoringResponse = outcome.body;
     const modelVersion = scoringResponse?.model_version ?? 'unknown';
 
     // §6.3: the envelope is a hard constraint — a returned limit never
@@ -254,7 +269,7 @@ async function debitHandler(request: AuthenticatedRequest) {
     if (declineReason) {
       await recordDecision({
         ...baseDecision, band, features: scoredFeatures, modelVersion, decision: 'declined', declineReason,
-        approvedLimitKobo: null, latencyMs: scoringLatencyMs,
+        approvedLimitKobo: null, latencyMs: scoringLatencyMs, engineResponse,
       });
       return json({
         success: true, decision: 'declined', reason: declineReason, requestedKobo: calc.obligationKobo,
@@ -272,7 +287,7 @@ async function debitHandler(request: AuthenticatedRequest) {
     const windows = computeWindows(calc.disbursedKobo, dailyRate, disbursementDate, windowParams);
     const approvedDecision: DecisionRecord = {
       ...baseDecision, band, features: scoredFeatures, modelVersion, decision: 'approved',
-      approvedLimitKobo, latencyMs: scoringLatencyMs,
+      approvedLimitKobo, latencyMs: scoringLatencyMs, engineResponse,
     };
 
     // ── 10. One transaction: register, book, guard Wallet A ───────────────
