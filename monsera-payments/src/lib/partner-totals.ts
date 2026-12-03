@@ -30,9 +30,9 @@ export interface PartnerChange {
   reference?: string;
 }
 
-/** Records changes to partner totals inside the caller's transaction. */
-export async function recordPartnerChanges(tx: Prisma.TransactionClient, changes: PartnerChange[], at: Date = new Date()) {
-  const rows = changes
+/** The PartnerBalanceChange rows for a set of changes (changes that move nothing are dropped). */
+export function partnerChangeRows(changes: PartnerChange[], at: Date = new Date()) {
+  return changes
     .filter((c) => (c.balanceDeltaKobo ?? 0) !== 0 || (c.outstandingDeltaKobo ?? 0) !== 0)
     .map((c) => ({
       partnerType: c.partnerType,
@@ -42,6 +42,11 @@ export async function recordPartnerChanges(tx: Prisma.TransactionClient, changes
       interactionAt: at,
       reference: c.reference ?? null,
     }));
+}
+
+/** Records changes to partner totals inside the caller's transaction. */
+export async function recordPartnerChanges(tx: Prisma.TransactionClient, changes: PartnerChange[], at: Date = new Date()) {
+  const rows = partnerChangeRows(changes, at);
   if (rows.length > 0) await tx.partnerBalanceChange.createMany({ data: rows });
 }
 

@@ -8,7 +8,7 @@ export function idempotencyTtlHours(): number {
   return Number.isFinite(hours) && hours > 0 ? hours : 24;
 }
 
-function idempotencyExpiry(): Date {
+export function idempotencyExpiry(): Date {
   return new Date(Date.now() + idempotencyTtlHours() * 3_600_000);
 }
 

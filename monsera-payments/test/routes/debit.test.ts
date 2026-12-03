@@ -24,6 +24,13 @@ jest.mock('@/lib/idempotency', () => ({
   saveIdempotencyRecordTx: jest.fn(),
 }));
 
+// The advance's two booking statements, replayed through the tx mock's
+// per-model calls (test/helpers/advance-booking-fake.ts).
+jest.mock('@/lib/advance-booking', () => {
+  const fake = jest.requireActual('../helpers/advance-booking-fake');
+  return { __esModule: true, lockCustomer: jest.fn(fake.fakeLockCustomer), bookAdvance: jest.fn(fake.fakeBookAdvance) };
+});
+
 jest.mock('@/lib/prisma', () => ({
   __esModule: true,
   default: {
@@ -47,11 +54,13 @@ import prisma from '@/lib/prisma';
 import * as Sentry from '@sentry/nextjs';
 import { checkIdempotency, saveIdempotencyRecordTx } from '@/lib/idempotency';
 import { POST as debitPost } from '@/app/api/transactions/debit/route';
+import { lockCustomer } from '@/lib/advance-booking';
 import { isAdjustWalletSql, fakeAdjustWallet, isDebitWalletASql, fakeDebitWalletA, isWalletATotalSql, walletATotalRows } from '../helpers/wallet-sql';
 
 const mockPrisma = prisma as any;
 const mockCheckIdempotency = checkIdempotency as jest.Mock;
 const mockSaveIdempotencyRecordTx = saveIdempotencyRecordTx as jest.Mock;
+const mockLockCustomer = lockCustomer as jest.Mock;
 const mockSentry = Sentry as unknown as { captureException: jest.Mock };
 
 const CORS_ORIGIN = 'https://app.plugmonsera.com';
@@ -73,12 +82,7 @@ function makeRequest({
   };
 }
 
-/** The SQL text of a tagged-template $executeRaw / $queryRaw call. */
-const sqlOf = (call: any[]) => (call[0] as TemplateStringsArray).join('?');
 
-/** All INSERT ... "Customers" statements the transaction issued. */
-const customerInserts = (tx: any) =>
-  tx.$executeRaw.mock.calls.filter((c: any[]) => /INSERT INTO "Customers"/.test(sqlOf(c)));
 
 function makeTxMock(overrides: Record<string, any> = {}, { walletBalanceNaira = 10_000_000 } = {}) {
   const walletA = { id: 1, balance: walletBalanceNaira }; // naira
@@ -482,7 +486,8 @@ describe('debit route — happy path', () => {
       201,
       expect.any(Object)
     );
-    expect(customerInserts(capturedTx)).toHaveLength(1); // new customer path (race-safe insert)
+    // Customer created if new and locked, in one race-safe statement.
+    expect(mockLockCustomer).toHaveBeenCalledWith(capturedTx, { meterToken: 'MT-001', band: 'B' });
   });
 
   it('updates the existing customer rather than creating one when the meter token is already known', async () => {
@@ -500,7 +505,8 @@ describe('debit route — happy path', () => {
     });
     await debitPost(req);
 
-    expect(customerInserts(capturedTx)).toHaveLength(0);
+    expect(mockLockCustomer).toHaveBeenCalledTimes(1);
+    expect(capturedTx.customer.create).not.toHaveBeenCalled();
     expect(capturedTx.customer.update).toHaveBeenCalled();
   });
 
@@ -643,8 +649,7 @@ describe('debit route — eligibility regressions', () => {
     await debitPost(approvedRequest());
 
     expect(mockPrisma.burnRate.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ band: 'A' }) }));
-    const [insert] = customerInserts(capturedTx);
-    expect(insert.slice(1)).toContain('A'); // band bound into the INSERT
+    expect(mockLockCustomer).toHaveBeenCalledWith(capturedTx, { meterToken: 'MT-001', band: 'A' }); // band of a new customer
   });
 });
 
@@ -667,9 +672,8 @@ describe('debit route — first-advance race for a brand-new meter', () => {
 
     expect(res.status).toBe(200);
     expect(body.decision).toBe('declined');
-    // Insert-if-absent, never a plain create that can hit the unique constraint.
-    expect(customerInserts(capturedTx)).toHaveLength(1);
-    expect(sqlOf(customerInserts(capturedTx)[0])).toMatch(/ON CONFLICT \("meterToken"\) DO NOTHING/);
+    // Insert-if-absent (lockCustomer), never a plain create that can hit the unique constraint.
+    expect(mockLockCustomer).toHaveBeenCalledTimes(1);
     expect(capturedTx.customer.create).not.toHaveBeenCalled();
     expect(capturedTx.obligation.create).not.toHaveBeenCalled();
   });
