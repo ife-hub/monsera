@@ -172,6 +172,8 @@ beforeEach(() => {
   mockPrisma.creditParameters.findFirst.mockResolvedValue(null); // fall back to env parameters
   mockPrisma.customerVendMetrics.findUnique.mockResolvedValue(null);
   mockPrisma.obligation.count.mockResolvedValue(0);
+  // Vend history (lib/scoring-features.ts loadVendHistory): none by default.
+  mockPrisma.$queryRaw = jest.fn().mockResolvedValue([]);
 
   global.fetch = jest.fn().mockResolvedValue({
     ok: true,
@@ -347,7 +349,7 @@ describe('debit route — calculation validation', () => {
 });
 
 describe('debit route — scoring engine outcomes', () => {
-  it('declines with HTTP 200 and logs a decision when the scoring engine call fails', async () => {
+  it('refuses with HTTP 200 and logs an error decision (not a decline) when the scoring engine call fails', async () => {
     (global.fetch as jest.Mock).mockRejectedValue(new Error('network error'));
     const req = makeRequest({
       body: { meterToken: 'MT-001', amount: 5000, disco: 'IKEDC' },
@@ -360,7 +362,7 @@ describe('debit route — scoring engine outcomes', () => {
     const body = await res.json();
     expect(body.decision).toBe('declined');
     expect(mockPrisma.decisionLog.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ decision: 'declined', declineReason: expect.stringContaining('Scoring engine error') }) })
+      expect.objectContaining({ data: expect.objectContaining({ decision: 'error', declineReason: expect.stringContaining('Scoring engine error') }) })
     );
   });
 
@@ -780,7 +782,7 @@ describe('debit route — spec conformance', () => {
     global.fetch = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED')) as any;
     const body = await (await debitPost(req())).json();
     expect(body.decision).toBe('declined');
-    expect(mockSentry.captureException).toHaveBeenCalledWith(expect.any(Error), { tags: { component: 'scoring-engine', type: 'scoring_unavailable' } });
+    expect(mockSentry.captureException).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({ tags: { component: 'scoring-engine', type: 'scoring_unavailable' } }));
   });
 
   it('§5: registers windows from the Band A burn rate (₦1,100) when no BurnRate row exists', async () => {
@@ -824,6 +826,135 @@ describe('debit route — overload', () => {
 
     expect(res.status).toBe(499);
     expect(global.fetch).not.toHaveBeenCalled();
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('debit route — Credit Engine handoff', () => {
+  const DAY = 86_400_000;
+  const req = () =>
+    makeRequest({ body: { meterToken: 'MT-001', amount: 5000, disco: 'IKEDC' }, headers: { 'API-Key': 'valid-key', 'Idempotency-Key': 'k-h' } });
+  const sent = () => (global.fetch as jest.Mock).mock.calls[0][1];
+  const loggedDecision = () => mockPrisma.decisionLog.create.mock.calls.at(-1)[0].data;
+  const engineSays = (status: number, body: unknown, headers: Record<string, string> = {}) => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (h: string) => headers[h.toLowerCase()] ?? null },
+      json: async () => body,
+    }) as any;
+  };
+  const declinedBody = { eligible: false, approved_amount: 0, reason: 'ACTIVE_OBLIGATION', score: 0, band: 'REJECTED', model_version: 'm1' };
+
+  afterEach(() => {
+    delete process.env.MONSERA_SERVICE_TOKEN;
+  });
+
+  it('§1: sends the service token as X-Monsera-Service-Token, not as a Bearer token', async () => {
+    process.env.MONSERA_SERVICE_TOKEN = 'shared-token';
+    engineSays(200, declinedBody);
+    await debitPost(req());
+    expect(sent().headers['X-Monsera-Service-Token']).toBe('shared-token');
+    expect(sent().headers.Authorization).toBeUndefined();
+  });
+
+  it('§1: falls back to SCORING_ENGINE_SECRET while MONSERA_SERVICE_TOKEN is not set', async () => {
+    engineSays(200, declinedBody);
+    await debitPost(req());
+    expect(sent().headers['X-Monsera-Service-Token']).toBe('secret');
+  });
+
+  it('§4/§6: sends the decision id as X-Correlation-ID and keeps the engine’s full answer on the decision', async () => {
+    engineSays(200, declinedBody, { 'x-correlation-id': 'engine-corr-1' });
+    const body = await (await debitPost(req())).json();
+    expect(sent().headers['X-Correlation-ID']).toBe(body.decisionId);
+    expect(loggedDecision()).toMatchObject({
+      decision: 'declined',
+      declineReason: 'ACTIVE_OBLIGATION',
+      engineResponse: { correlationIdSent: body.decisionId, correlationIdReturned: 'engine-corr-1', httpStatus: 200, body: declinedBody },
+    });
+  });
+
+  it('§5: a meter that has never vended sends days_since_last_vend = null', async () => {
+    engineSays(200, declinedBody);
+    await debitPost(req());
+    expect(JSON.parse(sent().body)).toMatchObject({ total_vends: 0, vend_count_last_60_days: 0, days_since_last_vend: null });
+  });
+
+  it('§5: a meter whose last vend was 90 days ago sends 90, not 0', async () => {
+    mockPrisma.$queryRaw = jest.fn().mockResolvedValue([{ total: 12, lastMs: Date.now() - 90 * DAY + 60_000, window: [] }]);
+    engineSays(200, declinedBody);
+    await debitPost(req());
+    expect(JSON.parse(sent().body)).toMatchObject({ total_vends: 12, vend_count_last_60_days: 0, days_since_last_vend: 90 });
+  });
+
+  it('§5: the 60-day figures come from the vend records as they are now', async () => {
+    const now = Date.now();
+    mockPrisma.$queryRaw = jest.fn().mockResolvedValue([{
+      total: 30,
+      lastMs: now - 2 * DAY + 60_000,
+      window: [
+        { a: 200_000, t: now - 2 * DAY + 60_000, s: 'SUCCESSFUL' },
+        { a: 400_000, t: now - 10 * DAY, s: 'SUCCESSFUL' },
+        { a: 300_000, t: now - 20 * DAY, s: 'FAILED' },
+        { a: 600_000, t: now - 30 * DAY, s: 'SUCCESSFUL' },
+      ],
+    }]);
+    engineSays(200, declinedBody);
+    await debitPost(req());
+    expect(JSON.parse(sent().body)).toMatchObject({
+      total_vends: 30, vend_count_last_60_days: 3, days_since_last_vend: 2, median_vend_amount: 4000, failed_vend_ratio: 25,
+    });
+  });
+
+  it.each([
+    [401, 'auth', false],
+    [403, 'auth', false],
+    [413, 'rejected', false],
+    [422, 'rejected', false],
+    [500, 'unavailable', true],
+    [503, 'unavailable', true],
+  ])('§3: HTTP %i is never an approval: logged as error (%s), retryable %s', async (status, failure, retryable) => {
+    engineSays(status, { detail: 'x' }, { 'x-correlation-id': 'engine-corr-2' });
+    const res = await debitPost(req());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({ decision: 'declined', retryable });
+    expect(body.reason).toBe(retryable ? 'Scoring service unavailable. Please retry.' : 'Eligibility check unavailable. Please try again later.');
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    expect(loggedDecision()).toMatchObject({
+      decision: 'error',
+      modelVersion: 'unknown',
+      declineReason: `Scoring engine error (${failure}): HTTP ${status}`,
+      engineResponse: { httpStatus: status, failure, correlationIdReturned: 'engine-corr-2', body: { detail: 'x' } },
+    });
+    expect(mockSentry.captureException).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({ tags: { component: 'scoring-engine', type: `scoring_${failure}` } }));
+  });
+
+  it('§7: a timeout is logged as error, retryable, and never approved', async () => {
+    global.fetch = jest.fn().mockRejectedValue(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })) as any;
+    const body = await (await debitPost(req())).json();
+    expect(body).toMatchObject({ decision: 'declined', retryable: true });
+    expect(loggedDecision()).toMatchObject({ decision: 'error', declineReason: 'Scoring engine error (unavailable): timed out after 8000ms' });
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('§6: an approved decision keeps the engine’s full answer too', async () => {
+    const approvedBody = { eligible: true, approved_amount: 7000, reason: null, score: 720, band: 'B', model_version: 'm1' };
+    engineSays(200, approvedBody, { 'x-correlation-id': 'engine-corr-3' });
+    let tx: any;
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb((tx = makeTxMock())));
+    const res = await debitPost(req());
+    expect(res.status).toBe(201);
+    const data = tx.decisionLog.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ decision: 'approved', engineResponse: { correlationIdReturned: 'engine-corr-3', httpStatus: 200, body: approvedBody } });
+  });
+
+  it('a 200 that is not a decision is logged as error, never approved', async () => {
+    engineSays(200, { hello: 'world' });
+    const body = await (await debitPost(req())).json();
+    expect(body.decision).toBe('declined');
+    expect(loggedDecision()).toMatchObject({ decision: 'error', engineResponse: { failure: 'bad_response' } });
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 });
