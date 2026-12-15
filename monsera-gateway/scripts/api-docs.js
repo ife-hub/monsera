@@ -16,14 +16,14 @@ const swaggerJsdoc = require('swagger-jsdoc');
 const REPO = path.join(__dirname, '..', '..');
 const OUT = path.join(__dirname, '..', 'src', 'docs', 'openapi.generated.ts');
 
-/** The documented routes: the same six files as monsera-backend, in the services that now serve them. */
+/** The documented routes: monsera-backend's documented files, in the services that now serve them. */
 const DOCUMENTED = [
   'monsera-users-admin/src/app/api/auth/login/route.ts',
   'monsera-payments/src/app/api/transactions/credit/route.ts',
   'monsera-payments/src/app/api/transactions/debit/route.ts',
   'monsera-vend-ingestion/src/app/api/partners/vends/route.ts',
   'monsera-vend-ingestion/src/app/api/partners/vends/batch/route.ts',
-  'monsera-payments/src/app/api/obligations/suspensions/route.ts',
+  // monsera-payments/src/app/api/obligations/suspensions/route.ts: left out of the docs for now (still served).
 ];
 
 function buildSpec() {
