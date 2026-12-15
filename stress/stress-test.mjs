@@ -1018,7 +1018,7 @@ async function main() {
       console.log(`  NOT approved (HTTP ${pre.status}, ${pre.ms.toFixed(0)}ms): ${reason}`);
       const hint =
         /scoring service unavailable|scoring engine error/i.test(reason)
-          ? 'The app cannot reach its scoring engine. Check SCORING_ENGINE_URL / SCORING_ENGINE_SECRET in .env (then restart the app), or run the mock: node stress/mock-scoring-engine.js and set SCORING_ENGINE_URL=http://localhost:4001.'
+          ? 'The app cannot reach its scoring engine. Check SCORING_ENGINE_URL / MONSERA_SERVICE_TOKEN in .env (then restart the app), or run the mock: node stress/mock-scoring-engine.js and set SCORING_ENGINE_URL=http://localhost:4001.'
           : /suspended|temporarily unavailable/i.test(reason)
             ? 'A feature flag is off in this database (disbursements_enabled or scoring_engine_enabled). Turn it on via /api/admin/flags or the FeatureFlag table.'
             : /inconsistent|feature/i.test(reason)

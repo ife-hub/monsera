@@ -144,13 +144,14 @@ model DecisionLog {
   features            Json               // complete feature vector with named values
   modelVersion        String             // scoring model version applied
   parameterVersion    String             // credit parameter envelope version
-  decision            String             // approved | declined
+  decision            String             // approved | declined | error (the engine gave no decision)
   declineReason       String?            // where applicable
   approvedLimitKobo   Int?               // where approved
   requestedKobo       Int                // obligation requested
   latencyMs           Int                // scoring call duration
   timestampUtc        DateTime           // decision time
   correlationId       String?            // ties decision to resulting transaction
+  engineResponse      Json?              // the scoring engine's full answer: HTTP status, correlation ids sent and returned, body
   createdAt           DateTime           @default(now())
 
   @@index([meterToken])

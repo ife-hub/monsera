@@ -154,11 +154,12 @@ export async function bookAdvance(tx: Prisma.TransactionClient, b: AdvanceBookin
     ), dl AS (
       INSERT INTO "DecisionLog"
         ("decisionId", "meterToken", band, features, "modelVersion", "parameterVersion", decision,
-         "declineReason", "approvedLimitKobo", "requestedKobo", "latencyMs", "timestampUtc", "correlationId")
+         "declineReason", "approvedLimitKobo", "requestedKobo", "latencyMs", "timestampUtc", "correlationId", "engineResponse")
       SELECT ${d.decisionId}::text, ${d.meterToken}::text, ${d.band}::text, ${JSON.stringify(d.features)}::jsonb,
              ${d.modelVersion}::text, ${d.parameterVersion}::text, ${d.decision}::text,
-             ${d.decision === 'declined' ? (d.declineReason ?? 'Not eligible') : null}::text,
-             ${d.approvedLimitKobo ?? null}::int, ${d.requestedKobo}::int, ${d.latencyMs}::int, ${ts(now)}, ${d.correlationId}::text
+             ${d.decision === 'approved' ? null : (d.declineReason ?? 'Not eligible')}::text,
+             ${d.approvedLimitKobo ?? null}::int, ${d.requestedKobo}::int, ${d.latencyMs}::int, ${ts(now)}, ${d.correlationId}::text,
+             ${d.engineResponse == null ? null : JSON.stringify(d.engineResponse)}::jsonb
         FROM t
       RETURNING id
     ), c AS (
