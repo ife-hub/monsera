@@ -17,11 +17,10 @@ describe('API documentation at the addresses monsera-backend used', () => {
     expect(DOCS_INIT).toContain("url: '/api/docs/spec'");
   });
 
-  it('the description covers the six partner routes monsera-backend documented', () => {
+  it('the description covers the partner routes, without the clock-suspension route for now', () => {
     expect(DOCS_SPEC.openapi).toBe('3.0.0');
     expect(Object.keys(DOCS_SPEC.paths).sort()).toEqual([
       '/api/auth/login',
-      '/api/obligations/suspensions',
       '/api/partners/vends',
       '/api/partners/vends/batch',
       '/api/transactions/credit',

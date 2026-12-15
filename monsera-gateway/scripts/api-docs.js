@@ -1,7 +1,8 @@
 /**
  * Builds the partner API description (OpenAPI 3.0) that the gateway serves at
- * /api/docs/spec, from the @swagger comments in the same six route files
- * monsera-backend documented (lib/swagger.ts there).
+ * /api/docs/spec, from the @swagger comments in the route files
+ * monsera-backend documented (lib/swagger.ts there), less the clock-suspension
+ * route for now.
  *
  * The gateway's Docker build only sees its own folder, so the result is
  * committed as src/docs/openapi.generated.ts:
@@ -16,14 +17,14 @@ const swaggerJsdoc = require('swagger-jsdoc');
 const REPO = path.join(__dirname, '..', '..');
 const OUT = path.join(__dirname, '..', 'src', 'docs', 'openapi.generated.ts');
 
-/** The documented routes: the same six files as monsera-backend, in the services that now serve them. */
+/** The documented routes: monsera-backend's documented files, in the services that now serve them. */
 const DOCUMENTED = [
   'monsera-users-admin/src/app/api/auth/login/route.ts',
   'monsera-payments/src/app/api/transactions/credit/route.ts',
   'monsera-payments/src/app/api/transactions/debit/route.ts',
   'monsera-vend-ingestion/src/app/api/partners/vends/route.ts',
   'monsera-vend-ingestion/src/app/api/partners/vends/batch/route.ts',
-  'monsera-payments/src/app/api/obligations/suspensions/route.ts',
+  // monsera-payments/src/app/api/obligations/suspensions/route.ts: left out of the docs for now (still served).
 ];
 
 function buildSpec() {
