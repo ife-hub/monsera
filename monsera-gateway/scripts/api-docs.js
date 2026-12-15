@@ -1,7 +1,8 @@
 /**
  * Builds the partner API description (OpenAPI 3.0) that the gateway serves at
- * /api/docs/spec, from the @swagger comments in the same six route files
- * monsera-backend documented (lib/swagger.ts there).
+ * /api/docs/spec, from the @swagger comments in the route files
+ * monsera-backend documented (lib/swagger.ts there), less the clock-suspension
+ * route for now.
  *
  * The gateway's Docker build only sees its own folder, so the result is
  * committed as src/docs/openapi.generated.ts:
