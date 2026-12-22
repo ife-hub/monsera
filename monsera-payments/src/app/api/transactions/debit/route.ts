@@ -138,6 +138,8 @@ async function debitHandler(request: AuthenticatedRequest) {
       meterToken,
       parameterVersion: params.version,
       requestedKobo: calc.obligationKobo,
+      discoAdminId: discoAdmin.id,
+      aggregatorId: isAggregator ? aggregator!.id : null,
     };
     // Platform-rule declines: logged (§6.1) and returned as HTTP 200 (§9.1).
     const declineByRule = async (

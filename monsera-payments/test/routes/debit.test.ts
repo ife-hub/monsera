@@ -261,6 +261,15 @@ it('declines with HTTP 200 when scoring_engine_enabled is false, without calling
     }));
   });
 
+  it('records which disco and aggregator each decision was for', async () => {
+    mockIsEnabled.mockImplementation(async (flag: string) => flag !== 'disbursements_enabled' && flag !== 'maintenance_mode');
+    const req = makeRequest({ body: { meterToken: 'MT-001', amount: 5000, disco: 'IKEDC' }, headers: { 'API-Key': 'valid-key' } });
+    await debitPost(req);
+    expect(mockPrisma.decisionLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ discoAdminId: 10, aggregatorId: 1 }),
+    }));
+  });
+
   it('does not reveal the suspension to a caller with an invalid API key', async () => {
     mockIsEnabled.mockImplementation(async (flag: string) => flag !== 'disbursements_enabled' && flag !== 'maintenance_mode');
     const req = makeRequest({ body: { meterToken: 'MT-001', amount: 5000, disco: 'IKEDC' }, headers: { 'API-Key': 'wrong' } });

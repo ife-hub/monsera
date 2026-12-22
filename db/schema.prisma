@@ -150,10 +150,19 @@ model DecisionLog {
   latencyMs           Int                // scoring call duration
   timestampUtc        DateTime           // decision time
   correlationId       String?            // ties decision to resulting transaction
+  // The partner whose request this decided. The disco is always known; the
+  // aggregator only when an aggregator asked. Both null on decisions logged
+  // before these columns existed (the table is append-only, so they were not
+  // backfilled; an approved one's partner is on its transaction).
+  discoAdminId        Int?
+  aggregatorId        Int?
   createdAt           DateTime           @default(now())
 
   @@index([meterToken])
   @@index([correlationId])
+  @@index([timestampUtc])
+  @@index([discoAdminId, timestampUtc])
+  @@index([aggregatorId, timestampUtc])
 }
 
 model Wallet {
