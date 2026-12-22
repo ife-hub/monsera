@@ -57,6 +57,7 @@ suite('advance booking on a real database', () => {
       decision: {
         decisionId: `dec-${seq}`, meterToken, band, features: { meter_id: meterToken, in_cohort: true, open_obligation_count: 0 },
         modelVersion: 'v1', parameterVersion: 'v1.0', decision: 'approved' as const, approvedLimitKobo: 700_000, requestedKobo: 400_000, latencyMs: 42,
+        discoAdminId: 1, aggregatorId: 1,
       },
       audit: { userId, employeeName: 'agg@test', emailAddress: 'agg@test', activity: `Debit ${transactionId}` },
       idempotency: {
@@ -109,7 +110,7 @@ suite('advance booking on a real database', () => {
     expect(o.defaultDate.toISOString()).toBe('2026-12-22T10:00:00.000Z');
 
     const d = await prisma.decisionLog.findFirstOrThrow();
-    expect(d).toMatchObject({ decision: 'approved', declineReason: null, correlationId: t.transactionId, approvedLimitKobo: 700_000, requestedKobo: 400_000, latencyMs: 42, band: 'A' });
+    expect(d).toMatchObject({ decision: 'approved', declineReason: null, correlationId: t.transactionId, approvedLimitKobo: 700_000, requestedKobo: 400_000, latencyMs: 42, band: 'A', discoAdminId: 1, aggregatorId: 1 });
     expect(d.features).toEqual({ meter_id: 'M-2', in_cohort: true, open_obligation_count: 0 });
 
     const c = await prisma.customer.findUniqueOrThrow({ where: { id: customer.id } });

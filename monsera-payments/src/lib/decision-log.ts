@@ -23,6 +23,9 @@ export interface DecisionRecord {
   latencyMs: number;
   /** Transaction id the decision produced (approved decisions only). */
   correlationId?: string | null;
+  /** The disco the request was for, and the aggregator that sent it (if one did). */
+  discoAdminId?: number | null;
+  aggregatorId?: number | null;
 }
 
 type Client = Prisma.TransactionClient | typeof prisma;
@@ -43,6 +46,8 @@ export async function recordDecision(record: DecisionRecord, client: Client = pr
       latencyMs: record.latencyMs,
       timestampUtc: new Date(),
       correlationId: record.correlationId ?? null,
+      discoAdminId: record.discoAdminId ?? null,
+      aggregatorId: record.aggregatorId ?? null,
     },
   });
 }
