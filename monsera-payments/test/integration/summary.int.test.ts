@@ -102,6 +102,8 @@ suite('transaction summary on a real database', () => {
     // counts only in the all-partners total.
     await decision('approved', DEC_1, null, null, 'T-1');
     await decision('declined', DEC_10, null, null);
+    // The engine couldn't answer: a request, but not in the approval rate.
+    await decision('error', DEC_10, 2, null);
   });
 
   afterAll(async () => {
@@ -123,7 +125,7 @@ suite('transaction summary on a real database', () => {
     expect(body.data).toEqual({
       from: null,
       to: null,
-      creditRequests: { total: 9, approved: 5, declined: 4, approvalRate: 5 / 9 },
+      creditRequests: { total: 10, approved: 5, declined: 4, errors: 1, approvalRate: 5 / 9 },
       disbursed: { count: 4, disbursedKobo: 181_818 + 363_636 + 636_363 + 363_636, obligationKobo: 1_700_000 },
       repaid: { count: 2, amountKobo: 550_000 },
       outstanding: { obligations: 3, amountKobo: 1_150_000 },
@@ -132,7 +134,7 @@ suite('transaction summary on a real database', () => {
 
   it('a period limits requests, advances and repayments, but outstanding is always what is owed now', async () => {
     const { body } = await call(STAFF, '?from=2026-12-01T00:00:00Z&to=2026-12-10T00:00:00Z');
-    expect(body.data.creditRequests).toEqual({ total: 2, approved: 2, declined: 0, approvalRate: 1 });
+    expect(body.data.creditRequests).toEqual({ total: 2, approved: 2, declined: 0, errors: 0, approvalRate: 1 });
     expect(body.data.disbursed).toEqual({ count: 1, disbursedKobo: 181_818, obligationKobo: 200_000 });
     expect(body.data.repaid).toEqual({ count: 0, amountKobo: 0 });
     expect(body.data.outstanding).toEqual({ obligations: 3, amountKobo: 1_150_000 });
@@ -141,7 +143,7 @@ suite('transaction summary on a real database', () => {
   it('a disco sees only its own figures', async () => {
     const { body } = await call(DISCO_2);
     expect(body.data).toMatchObject({
-      creditRequests: { total: 3, approved: 1, declined: 2 },
+      creditRequests: { total: 4, approved: 1, declined: 2, errors: 1 },
       disbursed: { count: 1, obligationKobo: 400_000 },
       repaid: { count: 0, amountKobo: 0 },
       outstanding: { obligations: 1, amountKobo: 400_000 },
@@ -152,7 +154,7 @@ suite('transaction summary on a real database', () => {
   it('an aggregator sees only what it sent', async () => {
     const { body } = await call(AGG, '?from=2026-12-01T00:00:00Z');
     expect(body.data).toMatchObject({
-      creditRequests: { total: 4, approved: 3, declined: 1 },
+      creditRequests: { total: 4, approved: 3, declined: 1, errors: 0 },
       disbursed: { count: 2, obligationKobo: 600_000 },
       repaid: { count: 2, amountKobo: 550_000 },
       outstanding: { obligations: 2, amountKobo: 750_000 },
@@ -161,7 +163,7 @@ suite('transaction summary on a real database', () => {
 
   it("a disco's older approvals count, through their transactions; nobody else's do", async () => {
     const { body } = await call(DISCO_1);
-    expect(body.data.creditRequests).toEqual({ total: 5, approved: 4, declined: 1, approvalRate: 0.8 });
+    expect(body.data.creditRequests).toEqual({ total: 5, approved: 4, declined: 1, errors: 0, approvalRate: 0.8 });
   });
 
   it('other roles see nothing', async () => {

@@ -49,7 +49,8 @@ async function countDecisions(
  * The dashboard totals, added up by the database over every matching row
  * (the transaction list is paged, so totals can't be added up from it).
  *
- * - creditRequests: credit decisions made in the period, approved or not.
+ * - creditRequests: credit requests in the period: approved, declined, or
+ *   errors (the engine couldn't answer); the approval rate leaves errors out.
  *   Declined requests never become transactions; they exist only in the
  *   decision log.
  * - disbursed: advances made in the period.
@@ -103,6 +104,11 @@ async function getHandler(request: AuthenticatedRequest) {
     const byDecision = (name: string) => decisions.find((d) => d.decision === name)?.n ?? 0;
     const total = decisions.reduce((sum, d) => sum + d.n, 0);
     const approved = byDecision('approved');
+    const declined = byDecision('declined');
+    // Requests the engine couldn't answer (decision 'error') are neither: they
+    // count as requests but not in the approval rate, so an outage doesn't
+    // read as a run of declines.
+    const decided = approved + declined;
 
     return NextResponse.json(
       {
@@ -113,9 +119,10 @@ async function getHandler(request: AuthenticatedRequest) {
           creditRequests: {
             total,
             approved,
-            declined: total - approved,
-            // Share of requests approved, 0–1; null when there were none.
-            approvalRate: total > 0 ? approved / total : null,
+            declined,
+            errors: total - decided,
+            // Share of decided requests approved, 0–1; null when none were decided.
+            approvalRate: decided > 0 ? approved / decided : null,
           },
           disbursed: {
             count: disbursed?._count._all ?? 0,

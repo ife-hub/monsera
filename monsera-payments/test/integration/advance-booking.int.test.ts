@@ -57,6 +57,7 @@ suite('advance booking on a real database', () => {
       decision: {
         decisionId: `dec-${seq}`, meterToken, band, features: { meter_id: meterToken, in_cohort: true, open_obligation_count: 0 },
         modelVersion: 'v1', parameterVersion: 'v1.0', decision: 'approved' as const, approvedLimitKobo: 700_000, requestedKobo: 400_000, latencyMs: 42,
+        engineResponse: { correlationIdSent: `dec-${seq}`, correlationIdReturned: 'eng-1', httpStatus: 200, body: { eligible: true, band: 'B' } },
         discoAdminId: 1, aggregatorId: 1,
       },
       audit: { userId, employeeName: 'agg@test', emailAddress: 'agg@test', activity: `Debit ${transactionId}` },
@@ -112,6 +113,7 @@ suite('advance booking on a real database', () => {
     const d = await prisma.decisionLog.findFirstOrThrow();
     expect(d).toMatchObject({ decision: 'approved', declineReason: null, correlationId: t.transactionId, approvedLimitKobo: 700_000, requestedKobo: 400_000, latencyMs: 42, band: 'A', discoAdminId: 1, aggregatorId: 1 });
     expect(d.features).toEqual({ meter_id: 'M-2', in_cohort: true, open_obligation_count: 0 });
+    expect(d.engineResponse).toEqual({ correlationIdSent: d.decisionId, correlationIdReturned: 'eng-1', httpStatus: 200, body: { eligible: true, band: 'B' } });
 
     const c = await prisma.customer.findUniqueOrThrow({ where: { id: customer.id } });
     expect(Number(c.outstanding)).toBe(4000);
