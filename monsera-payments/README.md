@@ -1,6 +1,6 @@
 # monsera-payments
 
-Advances (`POST /api/transactions/debit`), recoveries (`POST /api/transactions/credit`), transactions, wallets A/B/C, the float ledger, credit and recovery-window parameters, burn rates, cohort, clock suspensions, and the scheduled money jobs. All money movement on the platform happens here.
+Advances (`POST /api/transactions/debit`), recoveries (`POST /api/transactions/credit`), transactions and their dashboard totals (`GET /api/transactions/summary`), wallets A/B/C, the float ledger, credit and recovery-window parameters, burn rates, cohort, clock suspensions, and the scheduled money jobs. All money movement on the platform happens here.
 
 The handlers in `src/app/api` and the code in `src/lib` are monsera-backend's, unchanged apart from import paths; `src/route-adapter.ts` mounts them on Nest's Express server.
 

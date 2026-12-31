@@ -59,6 +59,7 @@ export function createProxy(redis: Redis | null) {
     if (!req.originalUrl.startsWith('/api/') && req.originalUrl !== '/api') return next();
     if (req.method === 'OPTIONS') return next(); // CORS preflight is answered by the gateway
     if (req.path === '/api/health') return next(); // the gateway's own aggregate health check
+    if (req.path === '/api/docs' || req.path.startsWith('/api/docs/')) return next(); // the API documentation, served by the gateway
     const path = req.originalUrl;
     const requestId = (req.headers['x-request-id'] as string) || randomUUID();
     res.setHeader('x-request-id', requestId);

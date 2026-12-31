@@ -83,3 +83,4 @@ Tests: `npm run test:all` and `npm run typecheck:all`; the ledger integration te
 - **Same secrets everywhere**: `JWT_SECRET` (gateway and all services), `INTERNAL_API_KEY` (vend-ingestion and notifications), `DATABASE_URL`, `REDIS_URL` and `BULLMQ_PREFIX` (every service in one environment; give each environment its own prefix or Redis database if they share a Redis).
 - **Workers**: payments and vend-ingestion run their queue workers and schedules unless `RUN_WORKERS=false`; keep at least one instance of each with workers on.
 - Each service's `GET /health` checks its database; the gateway's `GET /api/health` reports every service.
+- Partner API documentation: `GET /api/docs` (page) and `GET /api/docs/spec` (OpenAPI), served by the gateway.

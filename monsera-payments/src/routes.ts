@@ -22,6 +22,7 @@ import * as r17 from './app/api/transactions/[id]/route';
 import * as r18 from './app/api/wallet/[id]/route';
 import * as r19 from './app/api/wallet/add/[id]/route';
 import * as r20 from './app/api/wallet/subtract/[id]/route';
+import * as r21 from './app/api/transactions/summary/route';
 
 export const ROUTES: RouteEntry[] = [
   { path: '/api/burn-rates', module: r0 },
@@ -39,6 +40,7 @@ export const ROUTES: RouteEntry[] = [
   { path: '/api/transactions', module: r12 },
   { path: '/api/transactions/credit', module: r13 },
   { path: '/api/transactions/debit', module: r14 },
+  { path: '/api/transactions/summary', module: r21 },
   { path: '/api/wallet', module: r15 },
   { path: '/api/float-ledger/:id', module: r16 },
   { path: '/api/transactions/:id', module: r17 },

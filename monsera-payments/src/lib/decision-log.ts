@@ -29,6 +29,9 @@ export interface DecisionRecord {
   correlationId?: string | null;
   /** The scoring engine's full answer (lib/scoring-features.ts engineRecord), when it was called. */
   engineResponse?: Prisma.InputJsonValue | null;
+  /** The disco the request was for, and the aggregator that sent it (if one did). */
+  discoAdminId?: number | null;
+  aggregatorId?: number | null;
 }
 
 type Client = Prisma.TransactionClient | typeof prisma;
@@ -50,6 +53,8 @@ export async function recordDecision(record: DecisionRecord, client: Client = pr
       timestampUtc: new Date(),
       correlationId: record.correlationId ?? null,
       engineResponse: record.engineResponse ?? Prisma.DbNull,
+      discoAdminId: record.discoAdminId ?? null,
+      aggregatorId: record.aggregatorId ?? null,
     },
   });
 }
